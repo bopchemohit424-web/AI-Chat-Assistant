@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Chat Assistant</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/chat.js" defer></script>
+</head>
+<body>
+  <main class="workspace">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">✦</span>
+        <div><h1>AI Chat Assistant</h1><span class="model">Gemini 3.1 Flash-Lite</span></div>
+      </div>
+      <button type="button" id="new-chat" class="new-chat"><span aria-hidden="true">＋</span> New Chat</button>
+    </header>
+
+    <section id="conversation" class="conversation" aria-label="Conversation" tabindex="0">
+      <div id="welcome" class="welcome">
+        <span class="welcome-icon" aria-hidden="true">✦</span>
+        <h2>How can I help you?</h2>
+        <p>Ask a question or pick a prompt to get started.</p>
+        <div class="suggestions">
+          <button type="button">Explain a concept simply</button>
+          <button type="button">Brainstorm project ideas</button>
+          <button type="button">Draft a short email</button>
+        </div>
+      </div>
+      <div id="messages" class="messages" role="log" aria-label="Chat messages"></div>
+    </section>
+
+    <div class="compose-area">
+      <p id="error" class="error" role="alert" hidden></p>
+      <p id="loading" class="loading" role="status" hidden><span aria-hidden="true"></span> Gemini is thinking…</p>
+      <form id="chat-form" class="composer">
+        <label class="visually-hidden" for="message">Message</label>
+        <textarea id="message" rows="2" maxlength="4000" placeholder="Message Gemini…"></textarea>
+        <button id="send" type="submit" disabled>Send</button>
+      </form>
+      <p class="keyboard-hint">Enter to send · Shift + Enter for a new line</p>
+    </div>
+  </main>
+</body>
+</html>
