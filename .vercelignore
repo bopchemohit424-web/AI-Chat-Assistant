@@ -1,0 +1,9 @@
+.env
+.env.*
+.venv/
+.chat-state/
+.vercel/
+**/__pycache__/
+**/*.sqlite*
+**/*.db
+**/*.db-*

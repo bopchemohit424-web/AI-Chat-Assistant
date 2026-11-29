@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import ipaddress
 import sqlite3
 import time
 from pathlib import Path
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from gemini_connection import MODEL, create_client, load_api_key, settings
-from usage_limits import DEFAULT_DB, LimitReached, UsageLimits
+from usage_limits import LimitReached, UsageUnavailable, create_usage_limits, is_vercel_hosted
 
 MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
@@ -74,16 +75,22 @@ def generate_reply(messages, max_attempts, limits, access_code):
 
 def create_app(max_attempts=3):
     config = settings()
-    hosted = config.get("APP_MODE", "local") == "hosted"
+    vercel = is_vercel_hosted(config)
+    hosted = config.get("APP_MODE", "local") == "hosted" or vercel
     access_code = config.get("CHAT_ACCESS_CODE") or ""
     if config.get("APP_MODE", "local") not in ("local", "hosted"):
         raise ValueError("APP_MODE must be local or hosted.")
     if (hosted or access_code) and (len(access_code) < 24 or not access_code.isascii()
                                     or not access_code.isprintable() or " " in access_code):
         raise ValueError("CHAT_ACCESS_CODE must contain at least 24 printable ASCII characters without spaces.")
-    if hosted and not config.get("APP_ALLOWED_HOSTS"):
+    hosts = [host.strip() for host in config.get("APP_ALLOWED_HOSTS", "").split(",") if host.strip()]
+    if vercel:
+        hosts.extend(config[name] for name in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL")
+                     if config.get(name))
+    if hosted and not hosts:
         raise ValueError("Set APP_ALLOWED_HOSTS to the hosted domain.")
-    hosts = [host.strip() for host in config.get("APP_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",") if host.strip()]
+    if not hosted and not hosts:
+        hosts = ["127.0.0.1", "localhost"]
     if not hosts or any("*" in host for host in hosts):
         raise ValueError("APP_ALLOWED_HOSTS must list explicit hostnames.")
     if not access_code and any(host not in ("127.0.0.1", "localhost") for host in hosts):
@@ -91,7 +98,7 @@ def create_app(max_attempts=3):
     rate_limit = int(config.get("CHAT_RATE_LIMIT", "10"))
     if rate_limit < 1:
         raise ValueError("CHAT_RATE_LIMIT must be a positive integer.")
-    limits = UsageLimits(config.get("CHAT_USAGE_DB") or DEFAULT_DB)
+    limits = create_usage_limits(config)
     expected_digest = hashlib.sha256(access_code.encode()).digest()
     app = FastAPI(debug=False, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
@@ -112,12 +119,17 @@ def create_app(max_attempts=3):
             if not same_site:
                 raise HTTPException(403, "Open the chat directly on its server.")
         client_ip = request.client.host if request.client else "unknown"
+        if vercel:
+            try:
+                client_ip = str(ipaddress.ip_address(request.headers.get("x-vercel-forwarded-for", "")))
+            except ValueError:
+                client_ip = "unknown"
         try:
             limits.take("chat", str(client_ip), 60, rate_limit)
         except LimitReached as error:
             raise HTTPException(429, "Too many chat requests. Try again shortly.",
                                 headers={"Retry-After": str(error.retry_after)}) from None
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, UsageUnavailable):
             raise HTTPException(503, "Chat limits are temporarily unavailable.") from None
         supplied = request.headers.get("X-Chat-Access-Code", "")
         if access_code and not hmac.compare_digest(hashlib.sha256(supplied.encode()).digest(), expected_digest):
@@ -137,7 +149,7 @@ def create_app(max_attempts=3):
         except LimitReached as error:
             raise HTTPException(429, "Daily Gemini limit reached. It resets at midnight UTC.",
                                 headers={"Retry-After": str(error.retry_after)}) from None
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, UsageUnavailable):
             raise HTTPException(503, "Chat limits are temporarily unavailable.") from None
         except errors.APIError as error:
             if error.code == 429:

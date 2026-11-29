@@ -8,7 +8,7 @@ import httpx2
 from google.genai import errors
 
 from gemini_connection import MODEL, create_client, load_api_key, settings
-from usage_limits import DEFAULT_DB, LimitReached, UsageLimits
+from usage_limits import LimitReached, UsageUnavailable, create_usage_limits
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
 PROMPT = "Explain Artificial Intelligence in one sentence."
 
@@ -33,7 +33,7 @@ def main():
 
     try:
         config = settings()
-        limits = UsageLimits(config.get("CHAT_USAGE_DB") or DEFAULT_DB)
+        limits = create_usage_limits(config)
         with create_client(api_key, report_http_status) as client:
             for delay, model in ((1, MODEL), (2, FALLBACK_MODEL), (4, FALLBACK_MODEL)):
                 time.sleep(delay)
@@ -49,7 +49,7 @@ def main():
                     break
     except LimitReached:
         return fail("Daily Gemini limit reached. It resets at midnight UTC.")
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, UsageUnavailable):
         return fail("Chat limits are temporarily unavailable.")
     except errors.APIError as error:
         if error.code == 429:

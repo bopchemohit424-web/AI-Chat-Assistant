@@ -21,6 +21,7 @@ A local web chat application powered by the **Google Gemini API**. The backend u
 | Frontend | HTML, CSS, JavaScript |
 | Configuration | python-dotenv |
 | Session history | Browser `sessionStorage` |
+| Usage counters | SQLite locally, Upstash Redis REST API when hosted |
 
 ## Architecture
 
@@ -33,7 +34,7 @@ A local web chat application powered by the **Google Gemini API**. The backend u
 | --- | --- |
 | `app.py` | FastAPI routes, request validation, retries, and error handling |
 | `gemini_connection.py` | API key loading and Gemini SDK client setup |
-| `usage_limits.py` | SQLite-backed per-client rate limit and shared daily call counter |
+| `usage_limits.py` | Local SQLite and hosted Redis implementations for per-client and daily counters |
 | `serve.py` | Server launcher with configurable host and port |
 | `static/` | Chat interface markup, styles, and browser logic |
 | `test_gemini_connection.py` | Optional command-line connection diagnostic that makes live Gemini requests |
@@ -69,29 +70,31 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000/) in your browser. Type a mes
 
 Starting the server and opening the page are local operations. Sending a valid chat message sends its text and recent context to the Gemini API and uses your Gemini project's quota.
 
-## Hosted configuration
+## Vercel configuration
 
-Set the following values in your hosting provider's environment settings. Process environment variables take precedence over values in the local `.env`. Keep secrets out of source control and configure the public site to use HTTPS before sharing it.
+Use the repository root and the FastAPI framework preset. Vercel loads the exported `app` from `app.py` and installs `requirements.txt`. The Python version is pinned in `.python-version`. The existing FastAPI static mount serves the HTML, CSS, and JavaScript, so the UI and API use the same origin and need no frontend build command. See the [Vercel FastAPI guide](https://vercel.com/docs/frameworks/backend/fastapi) and [FastAPI static file support](https://vercel.com/changelog/fastapi-frontends-and-static-files-served-from-the-cdn).
+
+Set these values in the Vercel project's environment settings for each hosted environment you use. Keep the Gemini key, app access code, and Redis token server-side. Process environment variables take precedence over the local `.env`.
 
 | Variable | Value or behavior |
 | --- | --- |
-| `APP_MODE` | Set to `hosted` in production. Startup requires a valid access code and explicit allowed hostnames. |
-| `APP_ALLOWED_HOSTS` | Comma-separated hostname allowlist. Enter hostnames without schemes, ports, or wildcards. |
+| `APP_MODE` | Set to `hosted` for production and preview. Vercel production and preview also select hosted mode automatically when system variables are exposed. |
+| `APP_ALLOWED_HOSTS` | Comma-separated hostname allowlist, without schemes, ports, or wildcards. Vercel's deployment, branch, and production hostname variables are added automatically when available. Set this explicitly for custom domains or when those variables are disabled. |
 | `GEMINI_API_KEY` | Your Gemini API key. Set this as a secret in the provider's dashboard. |
 | `CHAT_ACCESS_CODE` | A unique, randomly generated shared code of at least 24 printable ASCII characters without spaces. Set this as a secret and share it privately with authorized users. |
-| `HOST` | Defaults to `127.0.0.1`. Set to `0.0.0.0` if the hosting platform requires it. |
-| `PORT` | Defaults to `8000`. Use the platform-provided port when available. |
+| `UPSTASH_REDIS_REST_URL` | HTTPS REST endpoint from the Upstash database dashboard. |
+| `UPSTASH_REDIS_REST_TOKEN` | Upstash REST token with write access. Set this as a secret. |
 | `CHAT_RATE_LIMIT` | Positive integer for chat requests per client IP per fixed minute. Default is `10`. Authentication failures also count. |
-| `CHAT_USAGE_DB` | Absolute path to a SQLite file on a writable persistent volume. Defaults to `.chat-state/usage.sqlite3` in the project directory. |
-| `TRUSTED_PROXY_IPS` | Optional comma-separated ingress proxy IPs or networks you control. Forwarded client addresses are ignored unless this is configured. |
 
-Use `python -B serve.py` as the hosting start command after installing the requirements. Point the platform's health probe at `GET /health` using an allowed host. It checks that the application is responding and does not contact Gemini or expose configuration.
+Vercel runs the app directly, so `HOST`, `PORT`, and `serve.py` are for running your own server. Local development uses SQLite, with optional `CHAT_USAGE_DB` to override the default `.chat-state/usage.sqlite3`. For a self-managed hosted server, use `APP_MODE=hosted`, the Redis settings above, and set `HOST`, `PORT`, and optional `TRUSTED_PROXY_IPS` for your ingress arrangement.
+
+`GET /health` checks that the app is responding without contacting Redis or Gemini. On Vercel with system variables exposed, the per-client rate limiter uses Vercel's forwarded client IP and groups requests with no valid IP into one bucket. See [Vercel request headers](https://vercel.com/docs/headers/request-headers).
 
 When the hosted chat asks for the access code, enter it in the password field and press **Send** again. The page sends the code in a request header and keeps it in the open page only. It is not saved with the chat history. Keep that header out of proxy logs and request tracing.
 
 ## Limits and restarts
 
-- The app allows **30 Gemini attempts per UTC calendar day**, shared by all users and workers using the same database. Each attempt is reserved before the SDK call, including retries and attempts that fail during transport. The diagnostic script uses the same budget when it points to the same database. Direct calls made elsewhere are outside this budget.
-- Both counters survive a server restart when the same database file is retained. An ephemeral filesystem, a new database path, or deleting the file resets the counters. Separate replicas with separate database files each get their own budget. Use one instance with persistent storage for a deployment-wide cap, or replace SQLite with a shared transactional store before scaling across hosts.
-- The rate limiter uses fixed minute windows, so traffic can arrive on both sides of a minute boundary. Users behind the same NAT or proxy may share a bucket. Configure forwarded IPs only for trusted ingress and restrict direct access to the backend. This limit is per IP and does not replace an ingress-level abuse control.
-- Rate and daily limit errors return HTTP `429` with a `Retry-After` header. If the database cannot be used, chat fails closed before making a Gemini call.
+- The app allows **30 Gemini attempts per UTC calendar day**. Each attempt is reserved before the SDK call, including retries and attempts that fail during transport. A hosted diagnostic configured with the same Redis database uses the same budget. Direct calls made elsewhere are outside this budget.
+- In hosted mode, a Redis Lua script checks, increments, and expires each counter in one atomic operation. All instances using the same Upstash database share the same quota, even after a cold start or redeploy. Use the same database across preview and production if both must share one cap. Different databases, a flush, or eviction of the quota key can reset or split that budget. See the [Upstash REST API docs](https://upstash.com/docs/redis/features/restapi).
+- Locally, SQLite counters survive restarts while the same file is retained. The per-IP limiter uses fixed minute windows, so traffic can arrive on both sides of a minute boundary and users behind a shared NAT may share a bucket.
+- Limit violations return HTTP `429` with `Retry-After`. Missing Redis configuration or a Redis failure returns HTTP `503` before an unreserved Gemini call. The hosted app never falls back to SQLite.
