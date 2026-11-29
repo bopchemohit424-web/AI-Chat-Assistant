@@ -6,6 +6,8 @@ const messages = document.querySelector("#messages");
 const welcome = document.querySelector("#welcome");
 const loading = document.querySelector("#loading");
 const error = document.querySelector("#error");
+const accessCodeField = document.querySelector("#access-code-field");
+const accessCode = document.querySelector("#access-code");
 const storageKey = "ai-chat-transcript";
 let transcript = [];
 let pending = null;
@@ -90,18 +92,24 @@ form.addEventListener("submit", async (event) => {
   updateControls();
 
   try {
+    const headers = { "Content-Type": "application/json" };
+    if (accessCode.value) headers["X-Chat-Access-Code"] = accessCode.value;
     const recent = transcript.slice(-24).map((message) => ({
       ...message,
       text: message.text.slice(0, 4000).trimEnd(),
     }));
     const response = await fetch("/api/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ messages: [...recent, userMessage] }),
       signal: controller.signal,
     });
     const result = await response.json().catch(() => ({}));
     if (controller.signal.aborted) return;
+    if (response.status === 401) {
+      accessCodeField.hidden = false;
+      accessCode.focus();
+    }
     if (!response.ok || typeof result.reply !== "string" || !result.reply.trim()) {
       throw new Error(typeof result.detail === "string" ? result.detail : "The assistant could not respond. Try again.");
     }
@@ -114,7 +122,7 @@ form.addEventListener("submit", async (event) => {
     turn.remove();
     welcome.hidden = transcript.length > 0;
     if (!input.value) input.value = text;
-    error.textContent = failure instanceof TypeError ? "Could not reach the local server." : failure.message;
+    error.textContent = failure instanceof TypeError ? "Could not reach the chat server." : failure.message;
     error.hidden = false;
   } finally {
     if (pending === controller) {

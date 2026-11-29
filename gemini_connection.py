@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -8,10 +9,14 @@ MODEL = "gemini-3.1-flash-lite"
 ENV_FILE = Path(__file__).with_name(".env")
 
 
+def settings():
+    return {**dotenv_values(ENV_FILE, interpolate=False), **os.environ}
+
+
 def load_api_key():
-    key = (dotenv_values(ENV_FILE, interpolate=False).get("GEMINI_API_KEY") or "").strip()
+    key = (settings().get("GEMINI_API_KEY") or "").strip()
     if not key or key == "your_gemini_api_key_here":
-        raise ValueError("Set GEMINI_API_KEY in the project's .env file.")
+        raise ValueError("Set GEMINI_API_KEY in the hosting environment or local .env file.")
     return key
 
 

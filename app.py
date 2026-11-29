@@ -1,9 +1,13 @@
+import hashlib
+import hmac
+import sqlite3
 import time
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import httpx2
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -11,7 +15,8 @@ from google.genai import errors, types
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from gemini_connection import MODEL, create_client, load_api_key
+from gemini_connection import MODEL, create_client, load_api_key, settings
+from usage_limits import DEFAULT_DB, LimitReached, UsageLimits
 
 MessageText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
@@ -33,21 +38,26 @@ class ChatRequest(BaseModel):
         return messages
 
 
-def generate_reply(messages, max_attempts):
+def generate_reply(messages, max_attempts, limits, access_code):
     try:
         key = load_api_key()
     except (OSError, ValueError):
-        raise HTTPException(503, "Set GEMINI_API_KEY in the local .env file.") from None
+        raise HTTPException(503, "Gemini credentials are not configured on the server.") from None
+
+    def redact(text):
+        safe_text = text.replace(key, "[REDACTED]")
+        return safe_text.replace(access_code, "[REDACTED]") if access_code else safe_text
 
     contents = [
         types.Content(
             role="user" if message.role == "user" else "model",
-            parts=[types.Part(text=message.text.replace(key, "[REDACTED]"))],
+            parts=[types.Part(text=redact(message.text))],
         )
         for message in messages
     ]
     with create_client(key) as client:
         for attempt in range(max_attempts):
+            limits.take_gemini_call()
             try:
                 reply = client.models.generate_content(model=MODEL, contents=contents)
                 break
@@ -59,12 +69,59 @@ def generate_reply(messages, max_attempts):
     text = (reply.text or "").strip()
     if not text:
         raise HTTPException(502, "Gemini returned no text. Try rephrasing your message.")
-    return text.replace(key, "[REDACTED]")
+    return redact(text)
 
 
 def create_app(max_attempts=3):
+    config = settings()
+    hosted = config.get("APP_MODE", "local") == "hosted"
+    access_code = config.get("CHAT_ACCESS_CODE") or ""
+    if config.get("APP_MODE", "local") not in ("local", "hosted"):
+        raise ValueError("APP_MODE must be local or hosted.")
+    if (hosted or access_code) and (len(access_code) < 24 or not access_code.isascii()
+                                    or not access_code.isprintable() or " " in access_code):
+        raise ValueError("CHAT_ACCESS_CODE must contain at least 24 printable ASCII characters without spaces.")
+    if hosted and not config.get("APP_ALLOWED_HOSTS"):
+        raise ValueError("Set APP_ALLOWED_HOSTS to the hosted domain.")
+    hosts = [host.strip() for host in config.get("APP_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",") if host.strip()]
+    if not hosts or any("*" in host for host in hosts):
+        raise ValueError("APP_ALLOWED_HOSTS must list explicit hostnames.")
+    if not access_code and any(host not in ("127.0.0.1", "localhost") for host in hosts):
+        raise ValueError("Public hostnames require CHAT_ACCESS_CODE.")
+    rate_limit = int(config.get("CHAT_RATE_LIMIT", "10"))
+    if rate_limit < 1:
+        raise ValueError("CHAT_RATE_LIMIT must be a positive integer.")
+    limits = UsageLimits(config.get("CHAT_USAGE_DB") or DEFAULT_DB)
+    expected_digest = hashlib.sha256(access_code.encode()).digest()
     app = FastAPI(debug=False, docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    def protect_chat(request: Request):
+        origin = request.headers.get("origin")
+        if origin:
+            try:
+                source = urlsplit(origin)
+                same_site = (source.scheme in (("https",) if hosted else ("http", "https"))
+                             and source.netloc.lower() == request.headers["host"].lower())
+            except ValueError:
+                same_site = False
+            if not same_site:
+                raise HTTPException(403, "Open the chat directly on its server.")
+        client_ip = request.client.host if request.client else "unknown"
+        try:
+            limits.take("chat", str(client_ip), 60, rate_limit)
+        except LimitReached as error:
+            raise HTTPException(429, "Too many chat requests. Try again shortly.",
+                                headers={"Retry-After": str(error.retry_after)}) from None
+        except (OSError, sqlite3.Error):
+            raise HTTPException(503, "Chat limits are temporarily unavailable.") from None
+        supplied = request.headers.get("X-Chat-Access-Code", "")
+        if access_code and not hmac.compare_digest(hashlib.sha256(supplied.encode()).digest(), expected_digest):
+            raise HTTPException(401, "Enter the chat access code to continue.")
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request, _error):
@@ -73,13 +130,15 @@ def create_app(max_attempts=3):
             content={"detail": "Send a non-empty message of up to 4,000 characters with valid chat history."},
         )
 
-    @app.post("/api/chat")
-    def chat(payload: ChatRequest, request: Request):
-        origin = request.headers.get("origin")
-        if origin and origin != f"http://{request.headers['host']}":
-            raise HTTPException(403, "Open the chat directly on localhost.")
+    @app.post("/api/chat", dependencies=[Depends(protect_chat)])
+    def chat(payload: ChatRequest):
         try:
-            return {"reply": generate_reply(payload.messages, max_attempts)}
+            return {"reply": generate_reply(payload.messages, max_attempts, limits, access_code)}
+        except LimitReached as error:
+            raise HTTPException(429, "Daily Gemini limit reached. It resets at midnight UTC.",
+                                headers={"Retry-After": str(error.retry_after)}) from None
+        except (OSError, sqlite3.Error):
+            raise HTTPException(503, "Chat limits are temporarily unavailable.") from None
         except errors.APIError as error:
             if error.code == 429:
                 raise HTTPException(429, "Gemini quota or rate limit reached. Try again later.") from None

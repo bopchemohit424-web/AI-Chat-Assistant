@@ -101,6 +101,16 @@ h1 { margin: 0 0 .15rem; font-size: clamp(.95rem, 3vw, 1.15rem); }
 }
 .user .bubble { background: #1a335d; border-color: #325589; }
 .compose-area { padding: .65rem clamp(.85rem, 3vw, 1.4rem) 1rem; }
+.access-code { display: grid; gap: .35rem; margin-bottom: .65rem; color: var(--muted); font-size: .875rem; }
+.access-code input {
+  padding: .55rem .7rem;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  background: #131f34;
+  color: inherit;
+  font: inherit;
+}
+.access-code input:focus-visible { outline: 2px solid var(--accent); }
 .composer {
   display: flex;
   align-items: flex-end;
